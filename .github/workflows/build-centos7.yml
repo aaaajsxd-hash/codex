@@ -1,16 +1,12 @@
 name: build-codex-centos7
 
-# 说明:
-#   GitHub 免费宿主机只有 Ubuntu/Windows/macOS 三种, 无法选择 CentOS 宿主机。
-#   本工作流把【整个编译过程】放进 centos:7 容器内完成:
-#   工具链 devtoolset-10、glibc 2.17、依赖全部来自 CentOS 7, 产物为
-#   glibc 2.17 原生二进制, 直接兼容公司 CentOS 7。
+# 自包含版本 (v2): SQLite 跳过补丁已直接内嵌, 无需在仓库放置 patches/ 目录。
+# GitHub 免费宿主机只有 Ubuntu/Windows/macOS 三种, 无法选 CentOS 宿主机;
+# 本工作流把整个编译过程放进 centos:7 容器 (devtoolset-10 + glibc 2.17),
+# 产物为 glibc 2.17 原生二进制, 直接兼容公司 CentOS 7。
 #
-# 前置: fork 本仓库后, 将本文件放到 .github/workflows/build-centos7.yml,
-#       并将 codex-disable-sqlite-v0.171.0-alpha.7.patch 放到
-#       patches/codex-disable-sqlite-v0.171.0-alpha.7.patch
-#
-# 触发: 手动 (仓库 Actions 页面 -> build-codex-centos7 -> Run workflow)
+# 使用: 把本文件放到 fork 的 .github/workflows/build-centos7.yml
+# 触发: Actions 页面 -> build-codex-centos7 -> Run workflow
 # 耗时: 约 40-90 分钟
 
 on:
@@ -28,13 +24,278 @@ jobs:
       - name: Checkout fork
         uses: actions/checkout@v4
 
+      - name: Write CentOS 7 vault yum repo file
+        run: |
+          mkdir -p repo-config
+          cat > repo-config/centos7-vault.repo <<'REPO_EOF'
+          [base]
+          name=CentOS-7 - Base (vault)
+          baseurl=https://vault.centos.org/7.9.2009/os/$basearch/
+          gpgcheck=0
+
+          [updates]
+          name=CentOS-7 - Updates (vault)
+          baseurl=https://vault.centos.org/7.9.2009/updates/$basearch/
+          gpgcheck=0
+
+          [extras]
+          name=CentOS-7 - Extras (vault)
+          baseurl=https://vault.centos.org/7.9.2009/extras/$basearch/
+          gpgcheck=0
+
+          [centos-sclo-rh]
+          name=CentOS-7 - SCLo rh (vault)
+          baseurl=https://vault.centos.org/7.9.2009/sclo/x86_64/rh/
+          gpgcheck=0
+
+          [epel-archive]
+          name=EPEL-7 (archive)
+          baseurl=https://archives.fedoraproject.org/pub/archive/epel/7/$basearch/
+          gpgcheck=0
+          REPO_EOF
+          echo "--- repo file ---"
+          cat repo-config/centos7-vault.repo
+
       - name: Switch to release tag and apply sqlite-skip patch
         run: |
           set -euxo pipefail
-          cp patches/codex-disable-sqlite-v0.171.0-alpha.7.patch /tmp/
-          git fetch --depth 1 origin tag rust-v0.171.0-alpha.7
+          cat > /tmp/codex-disable-sqlite.patch <<'CODEX_PATCH_EOF'
+          diff --git a/codex-rs/agent-message-board-host/src/lib.rs b/codex-rs/agent-message-board-host/src/lib.rs
+          index c2f782d..5a43598 100644
+          --- a/codex-rs/agent-message-board-host/src/lib.rs
+          +++ b/codex-rs/agent-message-board-host/src/lib.rs
+          @@ -87,7 +87,9 @@ pub fn install_agent_message_board(
+                               config: remote,
+                               http: config.http_client_factory(),
+                           }
+          -            } else if in_memory {
+          +            } else if in_memory || codex_state::sqlite_disabled_by_env() {
+          +                // SQLite-disabled runs keep boards usable in-process instead of
+          +                // persisting them to a local database.
+                           BoardBackend::InMemory
+                       } else {
+                           BoardBackend::Local(config.sqlite_config().clone())
+          @@ -112,6 +114,9 @@ pub async fn delete_agent_message_boards(
+               sqlite: &SqliteConfig,
+               thread_ids: &[ThreadId],
+           ) -> ThreadStoreResult<()> {
+          +    if codex_state::sqlite_disabled_by_env() {
+          +        return Ok(());
+          +    }
+               let boards = thread_ids
+                   .iter()
+                   .copied()
+          diff --git a/codex-rs/app-server/src/lib.rs b/codex-rs/app-server/src/lib.rs
+          index d7cc906..58119fe 100644
+          --- a/codex-rs/app-server/src/lib.rs
+          +++ b/codex-rs/app-server/src/lib.rs
+          @@ -1450,6 +1450,17 @@ struct StateDbInitResult {
+           async fn init_sqlite_state_db_with_fresh_start_on_corruption(
+               config: &Config,
+           ) -> anyhow::Result<StateDbInitResult> {
+          +    if rollout_state_db::sqlite_disabled() {
+          +        tracing::info!(
+          +            event.name = "state_db_disabled",
+          +            "skipping SQLite state runtime initialization ({})",
+          +            codex_state::DISABLE_SQLITE_ENV
+          +        );
+          +        return Ok(StateDbInitResult {
+          +            state_db: None,
+          +            recovery_notice: None,
+          +        });
+          +    }
+               let (result, backups) = codex_state::collect_runtime_db_backups(async {
+                   let mut attempted_backups = HashSet::new();
+                   loop {
+          diff --git a/codex-rs/ext/guardian-v3/src/lib.rs b/codex-rs/ext/guardian-v3/src/lib.rs
+          index 10ad351..317f059 100644
+          --- a/codex-rs/ext/guardian-v3/src/lib.rs
+          +++ b/codex-rs/ext/guardian-v3/src/lib.rs
+          @@ -53,6 +53,9 @@ pub async fn delete_local_boards(
+               sqlite: &SqliteConfig,
+               roots: &[SessionId],
+           ) -> codex_protocol::error::Result<()> {
+          +    if codex_state::sqlite_disabled_by_env() {
+          +        return Ok(());
+          +    }
+               codex_message_board::LocalAgentMessageBoard::delete_boards(
+                   sqlite,
+                   &local_board_options(),
+          diff --git a/codex-rs/rollout/src/state_db.rs b/codex-rs/rollout/src/state_db.rs
+          index 4cf78a2..eeb40cc 100644
+          --- a/codex-rs/rollout/src/state_db.rs
+          +++ b/codex-rs/rollout/src/state_db.rs
+          @@ -43,6 +43,14 @@ const STARTUP_BACKFILL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+           /// runtime, applies rollout metadata backfills as needed, and returns the
+           /// initialized handle.
+           pub async fn init(config: &impl RolloutConfigView) -> Option<StateDbHandle> {
+          +    if sqlite_disabled() {
+          +        info!(
+          +            event.name = "state_db_disabled",
+          +            "skipping SQLite state runtime initialization ({})",
+          +            codex_state::DISABLE_SQLITE_ENV
+          +        );
+          +        return None;
+          +    }
+               let config = RolloutConfig::from_view(config);
+               match try_init_with_roots(config.codex_home, config.sqlite, config.model_provider_id).await {
+                   Ok(runtime) => Some(runtime),
+          @@ -62,6 +70,13 @@ pub async fn try_init(config: &impl RolloutConfigView) -> anyhow::Result<StateDb
+               try_init_with_roots(config.codex_home, config.sqlite, config.model_provider_id).await
+           }
+           
+          +/// Returns `true` when the local SQLite state subsystem is disabled through
+          +/// `CODEX_DISABLE_SQLITE`. Callers that require a database should surface the
+          +/// skip to users instead of reporting a database failure.
+          +pub fn sqlite_disabled() -> bool {
+          +    codex_state::sqlite_disabled_by_env()
+          +}
+          +
+           async fn try_init_with_roots(
+               codex_home: PathBuf,
+               sqlite: SqliteConfig,
+          @@ -206,6 +221,14 @@ fn emit_startup_warning(message: &str) {
+           /// Unlike [`init`], this helper does not run rollout backfill. It is for
+           /// optional local reads from non-owning contexts such as remote app-server mode.
+           pub async fn get_state_db(config: &impl RolloutConfigView) -> Option<StateDbHandle> {
+          +    if sqlite_disabled() {
+          +        codex_state::record_fallback(
+          +            "get_state_db",
+          +            "sqlite_disabled",
+          +            /*telemetry_override*/ None,
+          +        );
+          +        return None;
+          +    }
+               let state_path = config.sqlite_config().state_db_path();
+               if !tokio::fs::try_exists(&state_path).await.unwrap_or(false) {
+                   codex_state::record_fallback(
+          diff --git a/codex-rs/state/src/lib.rs b/codex-rs/state/src/lib.rs
+          index 4ae3394..bb36d70 100644
+          --- a/codex-rs/state/src/lib.rs
+          +++ b/codex-rs/state/src/lib.rs
+          @@ -148,6 +148,55 @@ pub const PINNED_THREAD_SECTION_NAME: &str = "Pinned";
+           /// Environment variable for overriding the SQLite state database home directory.
+           pub const SQLITE_HOME_ENV: &str = "CODEX_SQLITE_HOME";
+           
+          +/// Environment variable that skips the local SQLite state subsystem entirely.
+          +///
+          +/// Truthy values (`1`, `true`, `yes`, `on`, case-insensitive) make Codex skip
+          +/// every local SQLite database: the state, thread-history, logs, goals,
+          +/// memories, queue, and agent message-board databases are neither opened nor
+          +/// created. Sessions keep persisting to JSONL rollout files, and callers keep
+          +/// their documented no-database fallbacks (for example, thread listing falls
+          +/// back to scanning rollout files).
+          +pub const DISABLE_SQLITE_ENV: &str = "CODEX_DISABLE_SQLITE";
+          +
+          +/// Returns `true` when local SQLite usage is disabled via [`DISABLE_SQLITE_ENV`].
+          +///
+          +/// The environment is read on every call so behavior follows the process
+          +/// environment; callers only reach this during rare initialization paths.
+          +pub fn sqlite_disabled_by_env() -> bool {
+          +    parse_disable_sqlite_env(&std::env::var(DISABLE_SQLITE_ENV).unwrap_or_default())
+          +}
+          +
+          +/// Parses the raw value of [`DISABLE_SQLITE_ENV`]. Split out for unit tests.
+          +fn parse_disable_sqlite_env(raw: &str) -> bool {
+          +    matches!(
+          +        raw.trim().to_ascii_lowercase().as_str(),
+          +        "1" | "true" | "yes" | "on"
+          +    )
+          +}
+          +
+          +#[cfg(test)]
+          +mod disable_sqlite_env_tests {
+          +    #[test]
+          +    fn parses_truthy_values() {
+          +        for value in ["1", "true", "TRUE", "True", "yes", "YES", "on", " ON "] {
+          +            assert!(
+          +                super::parse_disable_sqlite_env(value),
+          +                "{value:?} should disable sqlite"
+          +            );
+          +        }
+          +    }
+          +
+          +    #[test]
+          +    fn parses_falsy_values() {
+          +        for value in ["", "0", "false", "off", "no", "maybe", "1x", "truee"] {
+          +            assert!(
+          +                !super::parse_disable_sqlite_env(value),
+          +                "{value:?} should not disable sqlite"
+          +            );
+          +        }
+          +    }
+          +}
+          +
+           /// Errors encountered during DB operations. Tags: [stage]
+           pub const DB_ERROR_METRIC: &str = "codex.db.error";
+           /// Metrics on backfill process. Tags: [status]
+          diff --git a/codex-rs/state/src/runtime.rs b/codex-rs/state/src/runtime.rs
+          index b28083f..2977b42 100644
+          --- a/codex-rs/state/src/runtime.rs
+          +++ b/codex-rs/state/src/runtime.rs
+          @@ -139,6 +139,12 @@ impl StateRuntime {
+                   default_provider: String,
+                   telemetry_override: Option<&dyn DbTelemetry>,
+               ) -> anyhow::Result<Arc<Self>> {
+          +        if crate::sqlite_disabled_by_env() {
+          +            return Err(anyhow::anyhow!(
+          +                "local SQLite state is disabled by {}",
+          +                crate::DISABLE_SQLITE_ENV
+          +            ));
+          +        }
+                   tokio::fs::create_dir_all(sqlite.home()).await?;
+                   let state_migrator = runtime_state_migrator();
+                   let logs_migrator = runtime_logs_migrator();
+          diff --git a/codex-rs/tui/src/lib.rs b/codex-rs/tui/src/lib.rs
+          index e3db6b0..1e9c9fe 100644
+          --- a/codex-rs/tui/src/lib.rs
+          +++ b/codex-rs/tui/src/lib.rs
+          @@ -423,11 +423,16 @@ async fn init_state_db_for_app_server_target(
+               app_server_target: &AppServerTarget,
+           ) -> std::io::Result<Option<StateDbHandle>> {
+               match app_server_target {
+          -        AppServerTarget::Embedded => state_db::try_init(config).await.map(Some).map_err(|err| {
+          -            let database_path = codex_state::runtime_db_path_for_corruption_error(&err)
+          -                .unwrap_or_else(|| config.sqlite_config().state_db_path());
+          -            std::io::Error::other(LocalStateDbStartupError::new(database_path, err))
+          -        }),
+          +        AppServerTarget::Embedded => {
+          +            if state_db::sqlite_disabled() {
+          +                return Ok(None);
+          +            }
+          +            state_db::try_init(config).await.map(Some).map_err(|err| {
+          +                let database_path = codex_state::runtime_db_path_for_corruption_error(&err)
+          +                    .unwrap_or_else(|| config.sqlite_config().state_db_path());
+          +                std::io::Error::other(LocalStateDbStartupError::new(database_path, err))
+          +            })
+          +        }
+                   AppServerTarget::LocalDaemon { .. }
+                   | AppServerTarget::Remote { .. }
+                   | AppServerTarget::Cloud => Ok(state_db::get_state_db(config).await),
+          diff --git a/docs/config.md b/docs/config.md
+          index d35b0a8..0d7a0b1 100644
+          --- a/docs/config.md
+          +++ b/docs/config.md
+          @@ -13,3 +13,14 @@ Admins can set top-level `allow_managed_hooks_only = true` in
+           still allowing managed hooks from requirements and managed config layers. This
+           setting is only supported in `requirements.toml`; putting it in `config.toml`
+           does not enable managed-hooks-only mode.
+          +
+          +## Disabling local SQLite state
+          +
+          +Set `CODEX_DISABLE_SQLITE=1` (truthy values: `1`, `true`, `yes`, `on`) to skip
+          +every local SQLite database. Codex will not open or create the state,
+          +thread-history, logs, goals, memories, queue, or agent message-board
+          +databases. Sessions still persist to JSONL rollout files under the Codex home,
+          +and thread listing falls back to scanning those rollout files. Features that
+          +require the state database (for example sections, attachments, goals, and
+          +queue persistence) are unavailable in this mode. Agent message boards
+          +automatically fall back to in-memory operation.
+          CODEX_PATCH_EOF
+          git fetch --depth 1 origin tag rust-v0.171.0-alpha.7 \
+            || git fetch --depth 1 https://github.com/openai/codex.git tag rust-v0.171.0-alpha.7
           git checkout --detach rust-v0.171.0-alpha.7
-          git apply /tmp/codex-disable-sqlite-v0.171.0-alpha.7.patch
+          git apply /tmp/codex-disable-sqlite.patch
           git diff --stat
           echo "STABLE_GIT_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
@@ -44,36 +305,26 @@ jobs:
             -e STABLE_GIT_COMMIT \
             -v "$PWD:/src" -w /src \
             centos:7 bash -euxo pipefail -c '
-            # 1) CentOS 7 已 EOL: yum 源指向 vault 归档
-            if grep -q mirrorlist /etc/yum.repos.d/CentOS-Base.repo 2>/dev/null; then
-              sed -i -e "s|^mirrorlist=|#mirrorlist=|g" \
-                     -e "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" \
-                     /etc/yum.repos.d/CentOS-*.repo
-            fi
-            # 2) 安装编译工具链: devtoolset-10 (GCC 10) + cmake3 (aws-lc 需要)
-            yum install -y centos-release-scl epel-release || true
-            sed -i -e "s|^mirrorlist=|#mirrorlist=|g" \
-                   -e "s|^baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" \
-                   /etc/yum.repos.d/CentOS-SCLo-scl*.repo 2>/dev/null || true
-            sed -i -e "s|^metalink=|#metalink=|g" -e "s|^#baseurl=|baseurl=|g" \
-                   -e "s|//download.fedoraproject.org/pub/epel|//archives.fedoraproject.org/pub/archive/epel|g" \
-                   /etc/yum.repos.d/epel*.repo 2>/dev/null || true
+            # CentOS 7 已 EOL: 换用宿主机准备好的 vault 归档源
+            rm -f /etc/yum.repos.d/*.repo
+            cp /src/repo-config/centos7-vault.repo /etc/yum.repos.d/
+            yum clean all
+            # 编译工具链: devtoolset-10 (GCC 10) + cmake3 (aws-lc 需要)
             yum install -y devtoolset-10-gcc devtoolset-10-gcc-c++ devtoolset-10-binutils \
                             curl perl make patch xz tar bzip2 unzip which \
                             cmake3 libcap-devel
             yum install -y alsa-lib-devel || true
             ln -sf /usr/bin/cmake3 /usr/local/bin/cmake || true
-            # 3) Rust 工具链 (仓库固定 1.99.1)
+            # Rust 工具链 (仓库固定 1.99.1)
             export PATH="/root/.cargo/bin:$PATH"
             if ! command -v cargo >/dev/null 2>&1; then
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
                 | sh -s -- -y --profile minimal --default-toolchain 1.99.1
             fi
-            # 4) 编译 codex 主程序 (devtoolset-10 环境)
+            # 编译 codex 主程序
             source /opt/rh/devtoolset-10/enable
             cd /src/codex-rs
             cargo build --release --bin codex
-            # 5) 产物验证 + 导出
             mkdir -p /src/dist
             cp target/release/codex /src/dist/
             /src/dist/codex --version
@@ -90,3 +341,4 @@ jobs:
           name: codex-centos7-glibc217
           path: dist/codex
           if-no-files-found: error
+

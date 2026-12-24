@@ -1,8 +1,10 @@
 name: build-codex-centos7
 
-# 自包含版本 (v3): SQLite 跳过补丁已直接内嵌, 无需在仓库放置 patches/ 目录。
+# 自包含版本 (v4): SQLite 跳过补丁已直接内嵌, 无需在仓库放置 patches/ 目录。
+# v4 修复: 1) docker run 续行链中的注释会截断命令 -> 注释移到命令之前
+#          2) 增加磁盘清理步骤 (编译产物大, 释放 runner 磁盘)
 # v3 修复: 1) 去掉 bash -u (devtoolset enable 脚本在 CentOS 7 bash 4.2 下
-#          会因未设置的 MANPATH 报 unbound variable)
+#             会因未设置的 MANPATH 报 unbound variable)
 #          2) 容器内补装 git (cargo 拉取 git 依赖必需)
 # GitHub 免费宿主机只有 Ubuntu/Windows/macOS 三种, 无法选 CentOS 宿主机;
 # 本工作流把整个编译过程放进 centos:7 容器 (devtoolset-10 + glibc 2.17),
@@ -302,13 +304,20 @@ jobs:
           git diff --stat
           echo "STABLE_GIT_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                       /usr/local/.ghcup || true
+          sudo docker image prune -f || true
+          df -h /
+
       - name: Build inside CentOS 7 container
         run: |
+          # 注意: 容器内不用 bash -u —— devtoolset 的 enable 脚本在 CentOS 7
+          # 的 bash 4.2 下会因未设置的 MANPATH 触发 unbound variable 错误
           docker run --rm \
             -e STABLE_GIT_COMMIT \
             -v "$PWD:/src" -w /src \
-            # 注意: 不用 bash -u —— devtoolset 的 enable 脚本在 CentOS 7 的
-            # bash 4.2 下会因未设置的 MANPATH 触发 unbound variable 错误
             centos:7 bash -exo pipefail -c '
             # CentOS 7 已 EOL: 换用宿主机准备好的 vault 归档源
             rm -f /etc/yum.repos.d/*.repo

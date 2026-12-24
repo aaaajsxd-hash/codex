@@ -1,0 +1,92 @@
+name: build-codex-centos7
+
+# 说明:
+#   GitHub 免费宿主机只有 Ubuntu/Windows/macOS 三种, 无法选择 CentOS 宿主机。
+#   本工作流把【整个编译过程】放进 centos:7 容器内完成:
+#   工具链 devtoolset-10、glibc 2.17、依赖全部来自 CentOS 7, 产物为
+#   glibc 2.17 原生二进制, 直接兼容公司 CentOS 7。
+#
+# 前置: fork 本仓库后, 将本文件放到 .github/workflows/build-centos7.yml,
+#       并将 codex-disable-sqlite-v0.171.0-alpha.7.patch 放到
+#       patches/codex-disable-sqlite-v0.171.0-alpha.7.patch
+#
+# 触发: 手动 (仓库 Actions 页面 -> build-codex-centos7 -> Run workflow)
+# 耗时: 约 40-90 分钟
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-centos7:
+    name: Build codex (CentOS 7 container, glibc 2.17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Switch to release tag and apply sqlite-skip patch
+        run: |
+          set -euxo pipefail
+          cp patches/codex-disable-sqlite-v0.171.0-alpha.7.patch /tmp/
+          git fetch --depth 1 origin tag rust-v0.171.0-alpha.7
+          git checkout --detach rust-v0.171.0-alpha.7
+          git apply /tmp/codex-disable-sqlite-v0.171.0-alpha.7.patch
+          git diff --stat
+          echo "STABLE_GIT_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build inside CentOS 7 container
+        run: |
+          docker run --rm \
+            -e STABLE_GIT_COMMIT \
+            -v "$PWD:/src" -w /src \
+            centos:7 bash -euxo pipefail -c '
+            # 1) CentOS 7 已 EOL: yum 源指向 vault 归档
+            if grep -q mirrorlist /etc/yum.repos.d/CentOS-Base.repo 2>/dev/null; then
+              sed -i -e "s|^mirrorlist=|#mirrorlist=|g" \
+                     -e "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" \
+                     /etc/yum.repos.d/CentOS-*.repo
+            fi
+            # 2) 安装编译工具链: devtoolset-10 (GCC 10) + cmake3 (aws-lc 需要)
+            yum install -y centos-release-scl epel-release || true
+            sed -i -e "s|^mirrorlist=|#mirrorlist=|g" \
+                   -e "s|^baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" \
+                   /etc/yum.repos.d/CentOS-SCLo-scl*.repo 2>/dev/null || true
+            sed -i -e "s|^metalink=|#metalink=|g" -e "s|^#baseurl=|baseurl=|g" \
+                   -e "s|//download.fedoraproject.org/pub/epel|//archives.fedoraproject.org/pub/archive/epel|g" \
+                   /etc/yum.repos.d/epel*.repo 2>/dev/null || true
+            yum install -y devtoolset-10-gcc devtoolset-10-gcc-c++ devtoolset-10-binutils \
+                            curl perl make patch xz tar bzip2 unzip which \
+                            cmake3 libcap-devel
+            yum install -y alsa-lib-devel || true
+            ln -sf /usr/bin/cmake3 /usr/local/bin/cmake || true
+            # 3) Rust 工具链 (仓库固定 1.99.1)
+            export PATH="/root/.cargo/bin:$PATH"
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain 1.99.1
+            fi
+            # 4) 编译 codex 主程序 (devtoolset-10 环境)
+            source /opt/rh/devtoolset-10/enable
+            cd /src/codex-rs
+            cargo build --release --bin codex
+            # 5) 产物验证 + 导出
+            mkdir -p /src/dist
+            cp target/release/codex /src/dist/
+            /src/dist/codex --version
+            '
+
+      - name: Show result
+        run: |
+          ls -lh dist/
+          file dist/codex || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-centos7-glibc217
+          path: dist/codex
+          if-no-files-found: error

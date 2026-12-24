@@ -1,6 +1,9 @@
 name: build-codex-centos7
 
-# 自包含版本 (v6): SQLite 跳过补丁已直接内嵌, 无需在仓库放置 patches/ 目录。
+# 自包含版本 (v7): SQLite 跳过补丁已直接内嵌, 无需在仓库放置 patches/ 目录。
+# v7: 修复 vendored OpenSSL 构建缺 perl 模块 —— CentOS 7 精简 perl 不含
+#     IPC::Cmd (OpenSSL 3 Configure 必需), 补装 perl-IPC-Cmd perl-Data-Dumper;
+#     并加 cc 符号链接保险
 # v6: 1) 补丁步骤打印版本横幅 (日志可确认运行的版本)
 #     2) 容器内 fail-fast 自检: vendored openssl 不在 Cargo.toml 里就立即报错,
 #        不再编译 40 分钟后失败
@@ -70,7 +73,7 @@ jobs:
       - name: Switch to release tag and apply sqlite-skip patch
         run: |
           set -euxo pipefail
-          echo "=== WORKFLOW v6: openssl-vendored + fail-fast self-check ==="
+          echo "=== WORKFLOW v7: perl-IPC-Cmd fix ==="
           cat > /tmp/codex-disable-sqlite.patch <<'CODEX_PATCH_EOF'
           diff --git a/codex-rs/agent-message-board-host/src/lib.rs b/codex-rs/agent-message-board-host/src/lib.rs
           index c2f782d..5a43598 100644
@@ -352,7 +355,7 @@ jobs:
             # git: cargo 拉取 git 依赖 (nucleo/rmcp/mxc-sdk/sqlx fork) 必需
             yum install -y devtoolset-10-gcc devtoolset-10-gcc-c++ devtoolset-10-binutils \
                             git curl perl make patch xz tar bzip2 unzip which \
-                            cmake3 libcap-devel zlib-devel
+                            cmake3 libcap-devel zlib-devel perl-IPC-Cmd perl-Data-Dumper
             yum install -y alsa-lib-devel || true
             ln -sf /usr/bin/cmake3 /usr/local/bin/cmake || true
             # Rust 工具链 (仓库固定 1.99.1)
@@ -364,6 +367,7 @@ jobs:
             # 编译 codex 主程序
             git config --global --add safe.directory /src
             source /opt/rh/devtoolset-10/enable
+            ln -sf "$(command -v gcc)" /usr/local/bin/cc || true
             cd /src/codex-rs
             # fail-fast: 补丁必须已生效 (vendored openssl 必须存在于 Cargo.toml)
             grep -q "vendored" core/Cargo.toml || {
